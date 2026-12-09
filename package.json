@@ -15,7 +15,8 @@
       "./extensions/goal-loop.ts",
       "./extensions/harness-gates.ts",
       "./extensions/langfuse-trace.ts",
-      "./extensions/subagent/index.ts"
+      "./extensions/subagent/index.ts",
+      "./extensions/outside-agent.ts"
     ],
     "skills": [
       "./skills"
