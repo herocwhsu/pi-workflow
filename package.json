@@ -1,0 +1,37 @@
+{
+  "name": "pi-workflow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Portable multi-model Pi workflow package: English polish-input, multi-model subagents, provider-agnostic goal loop, harness gates, and lean 4-step story prompts.",
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/global-rules.ts",
+      "./extensions/polish-input.ts",
+      "./extensions/work-context.ts",
+      "./extensions/goal-loop.ts",
+      "./extensions/harness-gates.ts",
+      "./extensions/langfuse-trace.ts",
+      "./extensions/subagent/index.ts"
+    ],
+    "skills": [
+      "./skills"
+    ],
+    "prompts": [
+      "./prompts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  }
+}

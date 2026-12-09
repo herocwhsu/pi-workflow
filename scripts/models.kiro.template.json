@@ -1,0 +1,29 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "kiro-claude": {
+      "name": "Kiro Gateway (Claude)",
+      "baseUrl": "http://localhost:7788",
+      "api": "anthropic-messages",
+      "apiKey": "__KIRO_API_KEY_EXPR__",
+      "models": [
+        {
+          "id": "claude-opus-5.5",
+          "name": "Claude Opus 5.5 (Kiro)",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 200000,
+          "maxTokens": 32768
+        },
+        {
+          "id": "claude-sonnet-5.5",
+          "name": "Claude Sonnet 5.5 (Kiro)",
+          "reasoning": true,
+          "input": ["text", "image"],
+          "contextWindow": 200000,
+          "maxTokens": 32768
+        }
+      ]
+    }
+  }
+}
