@@ -6,12 +6,21 @@
       "baseUrl": "http://localhost:7788",
       "api": "anthropic-messages",
       "apiKey": "__KIRO_API_KEY_EXPR__",
+      "headers": {
+        "x-kiro-client": "pi"
+      },
       "models": [
         {
           "id": "claude-opus-5.5",
           "name": "Claude Opus 5.5 (Kiro)",
           "reasoning": true,
           "input": ["text", "image"],
+          "cost": {
+            "input": 4,
+            "output": 20,
+            "cacheRead": 0.2,
+            "cacheWrite": 5
+          },
           "contextWindow": 200000,
           "maxTokens": 32768
         },
@@ -20,6 +29,12 @@
           "name": "Claude Sonnet 5.5 (Kiro)",
           "reasoning": true,
           "input": ["text", "image"],
+          "cost": {
+            "input": 2,
+            "output": 10,
+            "cacheRead": 0.1,
+            "cacheWrite": 2.5
+          },
           "contextWindow": 200000,
           "maxTokens": 32768
         }
