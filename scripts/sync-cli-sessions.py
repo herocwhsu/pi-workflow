@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Incremental, idempotent exporter: Claude Code & Codex CLI JSONL -> Langfuse.
+"""Incremental, idempotent exporter: Claude Code, Codex CLI & agy sessions -> Langfuse.
 
 Reads local session transcripts from:
   - Claude Code: ~/.claude/projects/*/*.jsonl (+ <session>/subagents/agent-*.jsonl)
   - Codex CLI:   ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl
+  - agy:         ~/.gemini/antigravity-cli/conversations/<id>.db (SQLite + protobuf steps)
 
 Exports deterministic (uuid5) traces, LLM generations, tool spans (with error
 status), subagent spans, estimated costs, and `tool_success_rate` scores to
@@ -19,10 +20,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import json
 import os
 import pathlib
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -42,9 +45,14 @@ SECRET_PATTERNS = (
     re.compile(r"\bsk-(?:ant|proj|live|test)?-[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
     re.compile(r"(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s\"']+", re.IGNORECASE),
     re.compile(
         r"\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|PASSWORD|SECRET)\s*=\s*)[^\s\"'`]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'(\\*"[\w-]*(?:api[_-]?key|secret|token|passw(?:or)?d|private[_-]?key|credential|authorization)[\w-]*\\*"\s*:\s*\\*")[^"\\]+',
         re.IGNORECASE,
     ),
 )
@@ -82,8 +90,9 @@ def format_payload(value: Any, capture: str) -> Any:
             return {"type": type(value).__name__}
 
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
-    clipped = clip_text(text)
-    return redact_text(clipped) if capture == "sanitized" else clipped
+    if capture == "sanitized":
+        text = redact_text(text)
+    return clip_text(text)
 
 
 def estimate_cost_usd(
@@ -884,6 +893,317 @@ def parse_codex_session(jsonl_path: pathlib.Path, capture: str = "sanitized") ->
     return events
 
 
+# agy stores steps as protobuf blobs with no published schema. Field numbers below
+# were mapped from agy 1.5.x conversation files; anything that fails to decode is skipped.
+AGY_STEP_USER = 14
+AGY_STEP_MODEL = 15
+AGY_STEP_MESSAGE = 101
+AGY_STEP_TOOL = 132
+AGY_STATUS_ERROR = 7
+AGY_PI_BRIDGE_MARKER = b"/.pi/agent/antigravity/bridges/"
+AGY_SESSION_INSTRUCTIONS = re.compile(r"^\s*<session_instructions>.*?</session_instructions>\s*", re.DOTALL)
+
+
+class AgySessionUnreadable(Exception):
+    """The agy conversation DB could not be read now (locked, mid-checkpoint); retry later."""
+
+
+def _pb_varint(buf: bytes, i: int) -> tuple[int, int]:
+    result = shift = 0
+    while True:
+        if i >= len(buf) or shift >= 64:
+            raise ValueError("bad varint")
+        b = buf[i]
+        i += 1
+        result |= (b & 0x7F) << shift
+        shift += 7
+        if b < 0x80:
+            return result, i
+
+
+def _pb_fields(buf: bytes) -> list[tuple[int, Any]]:
+    out: list[tuple[int, Any]] = []
+    i = 0
+    while i < len(buf):
+        key, i = _pb_varint(buf, i)
+        num, wire = key >> 3, key & 7
+        if wire == 0:
+            val, i = _pb_varint(buf, i)
+        elif wire == 1:
+            val, i = buf[i : i + 8], i + 8
+        elif wire == 2:
+            n, i = _pb_varint(buf, i)
+            if i + n > len(buf):
+                raise ValueError("length past end")
+            val, i = buf[i : i + n], i + n
+        elif wire == 5:
+            val, i = buf[i : i + 4], i + 4
+        else:
+            raise ValueError(f"unsupported wire type {wire}")
+        if num == 0 or i > len(buf):
+            raise ValueError("malformed message")
+        out.append((num, val))
+    return out
+
+
+def _pb_get(buf: Any, *path: int) -> Any:
+    cur = buf
+    for num in path:
+        if not isinstance(cur, (bytes, bytearray)):
+            return None
+        try:
+            cur = next((v for f, v in _pb_fields(cur) if f == num), None)
+        except ValueError:
+            return None
+        if cur is None:
+            return None
+    return cur
+
+
+def _pb_str(buf: Any, *path: int) -> str:
+    val = _pb_get(buf, *path)
+    return val.decode("utf-8", errors="replace") if isinstance(val, (bytes, bytearray)) else ""
+
+
+def _pb_int(buf: Any, *path: int) -> int:
+    val = _pb_get(buf, *path)
+    return val if isinstance(val, int) else 0
+
+
+def _pb_ts(buf: Any, *path: int) -> Optional[str]:
+    msg = _pb_get(buf, *path)
+    sec = _pb_get(msg, 1)
+    if not isinstance(sec, int):
+        return None
+    nanos = _pb_get(msg, 2)
+    try:
+        dt = datetime.fromtimestamp(sec, tz=timezone.utc)
+        if isinstance(nanos, int) and 0 < nanos < 1_000_000_000:
+            dt += timedelta(microseconds=nanos // 1000)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _agy_read(db_path: pathlib.Path, immutable: bool) -> tuple[Any, list, list]:
+    uri = f"{db_path.resolve().as_uri()}?mode=ro" + ("&immutable=1" if immutable else "")
+    db = sqlite3.connect(uri, uri=True)
+    try:
+        meta_row = db.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+        steps = db.execute("SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx").fetchall()
+        gen_rows = db.execute("SELECT data FROM gen_metadata").fetchall()
+    finally:
+        db.close()
+    return meta_row, steps, gen_rows
+
+
+def parse_agy_session(db_path: pathlib.Path, capture: str = "sanitized") -> list[dict]:
+    try:
+        meta_row, steps, gen_rows = _agy_read(db_path, immutable=False)
+    except sqlite3.Error as exc:
+        # A closed WAL-mode DB has no -shm, and read-only mode cannot create one.
+        # With no -wal there is nothing uncheckpointed, so an immutable read is exact.
+        if db_path.with_name(db_path.name + "-wal").exists():
+            raise AgySessionUnreadable(str(exc)) from exc
+        try:
+            meta_row, steps, gen_rows = _agy_read(db_path, immutable=True)
+        except sqlite3.Error as exc2:
+            raise AgySessionUnreadable(str(exc2)) from exc2
+
+    meta = meta_row[0] if meta_row else b""
+    conv_id = db_path.stem
+    session_id = _pb_str(meta, 6) or conv_id
+    parent_id = _pb_str(meta, 5)
+    workspace = _pb_str(meta, 7)
+    cwd = workspace[len("file://"):] if workspace.startswith("file://") else workspace
+    project = pathlib.Path(cwd).name if cwd else "workspace"
+
+    models: dict[str, str] = {}
+    for (data,) in gen_rows:
+        resp_id = _pb_str(data, 1, 4, 7)
+        model = _pb_str(data, 1, 19)
+        if resp_id and model:
+            models[resp_id] = model
+
+    turns: list[dict] = []
+
+    def new_turn(key: str, text: str, ts: str) -> dict:
+        turn = {"key": key, "input": text, "start_ts": ts, "end_ts": ts, "gens": [], "tools": []}
+        turns.append(turn)
+        return turn
+
+    current: Optional[dict] = None
+    for idx, step_type, status, payload in steps:
+        if not isinstance(payload, (bytes, bytearray)):
+            continue
+        try:
+            _pb_fields(payload)
+        except ValueError:
+            continue
+        start_ts = _pb_ts(payload, 5, 1) or (current["end_ts"] if current else None) or _iso_now()
+        end_ts = _pb_ts(payload, 5, 8) or start_ts
+
+        if step_type == AGY_STEP_USER:
+            if AGY_PI_BRIDGE_MARKER in payload:
+                return []
+            text = AGY_SESSION_INSTRUCTIONS.sub("", _pb_str(payload, 19, 2))
+            current = new_turn(str(idx), text, start_ts)
+            continue
+        if step_type == AGY_STEP_MESSAGE:
+            if current is None and parent_id:
+                text = _pb_str(payload, 114, 2, 10, 1) or _pb_str(payload, 114, 1)
+                current = new_turn(str(idx), text, start_ts)
+            continue
+        if step_type not in (AGY_STEP_MODEL, AGY_STEP_TOOL):
+            continue
+        if current is None:
+            current = new_turn(str(idx), "", start_ts)
+        current["end_ts"] = max(current["end_ts"], end_ts)
+
+        if step_type == AGY_STEP_MODEL:
+            usage = _pb_get(payload, 5, 9)
+            resp_id = _pb_str(usage, 7) or f"step-{idx}"
+            current["gens"].append({
+                "idx": idx,
+                "model": models.get(resp_id, "unknown"),
+                "start_ts": start_ts,
+                "end_ts": end_ts,
+                "text": _pb_str(payload, 20, 1),
+                "input": _pb_int(usage, 2),
+                "output": _pb_int(usage, 3),
+                "cache_read": _pb_int(usage, 5),
+            })
+        else:
+            is_err = status == AGY_STATUS_ERROR
+            output = (_pb_str(payload, 31, 2) or _pb_str(payload, 31, 3)) if is_err else _pb_str(payload, 140, 2, 1)
+            args_raw = _pb_str(payload, 5, 4, 3)
+            try:
+                args: Any = json.loads(args_raw) if args_raw else None
+            except json.JSONDecodeError:
+                args = args_raw
+            current["tools"].append({
+                "idx": idx,
+                "call_id": _pb_str(payload, 5, 4, 1) or f"step-{idx}",
+                "name": _pb_str(payload, 5, 4, 2) or "unknown",
+                "input": args,
+                "output": output,
+                "is_error": is_err,
+                "start_ts": start_ts,
+                "end_ts": end_ts,
+            })
+
+    agent_tag = "agy"
+    provider = "google"
+    events: list[dict] = []
+    for turn in turns:
+        if not (turn["gens"] or turn["tools"]):
+            continue
+        key = f"{conv_id}:{turn['key']}"
+        trace_id = det_uuid(f"agy:trace:{key}")
+        last_model = next((g["model"] for g in reversed(turn["gens"]) if g["model"] != "unknown"), "unknown")
+        last_output = next((g["text"] for g in reversed(turn["gens"]) if g["text"]), "")
+        tool_total = len(turn["tools"])
+        tool_errors = sum(1 for t in turn["tools"] if t["is_error"])
+
+        tags = ["cli-sync", f"agent:{agent_tag}", f"project:{project}", f"provider:{provider}"]
+        if parent_id:
+            tags.append("agy:subagent")
+        events.append({
+            "id": det_uuid(f"ev:agy:trace:{key}"),
+            "type": "trace-create",
+            "timestamp": turn["start_ts"],
+            "body": {
+                "id": trace_id,
+                "timestamp": turn["start_ts"],
+                "name": f"{agent_tag}:{project}",
+                "sessionId": session_id,
+                "tags": tags,
+                "input": format_payload(turn["input"], capture),
+                "output": format_payload(last_output, capture),
+                "metadata": {
+                    "source": "cli-sync",
+                    "agent": agent_tag,
+                    "skill_name": f"{agent_tag}:{project}",
+                    "model": f"{provider}/{last_model}",
+                    "provider": provider,
+                    "project": project,
+                    "cwd": cwd,
+                    "turns": len(turn["gens"]),
+                    "tool_calls": tool_total,
+                    "tool_errors": tool_errors,
+                    "input_tokens": sum(g["input"] for g in turn["gens"]),
+                    "output_tokens": sum(g["output"] for g in turn["gens"]),
+                    "cache_read": sum(g["cache_read"] for g in turn["gens"]),
+                    "cache_creation": 0,
+                    "conversation_id": conv_id,
+                    **({"parent_session_id": parent_id} if parent_id else {}),
+                },
+            },
+        })
+
+        for n, g in enumerate(turn["gens"], 1):
+            events.append({
+                "id": det_uuid(f"ev:agy:gen:{conv_id}:{g['idx']}"),
+                "type": "generation-create",
+                "timestamp": g["end_ts"],
+                "body": {
+                    "id": det_uuid(f"agy:gen:{conv_id}:{g['idx']}"),
+                    "traceId": trace_id,
+                    "name": f"{agent_tag}:turn-{n}",
+                    "model": f"{provider}/{g['model']}",
+                    "startTime": g["start_ts"],
+                    "endTime": g["end_ts"],
+                    "output": format_payload(g["text"], capture) if g["text"] else None,
+                    "usage": {
+                        "input": g["input"],
+                        "output": g["output"],
+                        "total": g["input"] + g["output"],
+                        "unit": "TOKENS",
+                    },
+                    "usageDetails": {
+                        "input": g["input"],
+                        "output": g["output"],
+                        "cache_read_input_tokens": g["cache_read"],
+                    },
+                },
+            })
+
+        for t in turn["tools"]:
+            events.append({
+                "id": det_uuid(f"ev:agy:tool:{conv_id}:{t['idx']}"),
+                "type": "span-create",
+                "timestamp": t["end_ts"],
+                "body": {
+                    "id": det_uuid(f"agy:tool:{conv_id}:{t['idx']}"),
+                    "traceId": trace_id,
+                    "name": f"tool:{t['name']}",
+                    "startTime": t["start_ts"],
+                    "endTime": t["end_ts"],
+                    "level": "ERROR" if t["is_error"] else "DEFAULT",
+                    "input": format_payload(t["input"], capture),
+                    "output": format_payload(t["output"], capture),
+                    "metadata": {"toolName": t["name"], "callId": t["call_id"], "isError": t["is_error"]},
+                },
+            })
+
+        if tool_total > 0:
+            ok = tool_total - tool_errors
+            events.append({
+                "id": det_uuid(f"ev:agy:score:tool:{key}"),
+                "type": "score-create",
+                "timestamp": turn["end_ts"],
+                "body": {
+                    "id": det_uuid(f"agy:score:tool:{key}"),
+                    "traceId": trace_id,
+                    "name": "tool_success_rate",
+                    "value": round(ok / tool_total, 4),
+                    "comment": f"{ok}/{tool_total} tool calls succeeded",
+                },
+            })
+
+    return events
+
+
 def load_langfuse_config() -> dict[str, str]:
     env_file = pathlib.Path(os.getenv("PI_CODING_AGENT_DIR", str(pathlib.Path.home() / ".pi" / "agent"))) / "langfuse.env"
     file_vars: dict[str, str] = {}
@@ -918,6 +1238,15 @@ def chunked(items: list[Any], size: int) -> Iterable[list[Any]]:
 def _file_signature(path: pathlib.Path) -> list[int]:
     st = path.stat()
     sig = [st.st_mtime_ns, st.st_size]
+    wal = path.with_name(path.name + "-wal")
+    try:
+        wst = wal.stat()
+    except FileNotFoundError:
+        wst = None
+    if wst is not None and wst.st_size > 0:
+        # SQLite rewrites a WAL in place after a checkpoint, so size alone can stay flat.
+        # An empty WAL's mtime is ignored: agy touches it on every open.
+        sig.extend([wst.st_mtime_ns, wst.st_size])
     sub_dir = path.parent / path.stem / "subagents"
     if sub_dir.is_dir():
         sub_files = sorted(sub_dir.glob("agent-*.jsonl"))
@@ -935,6 +1264,22 @@ def needs_sync(path: pathlib.Path, state: dict[str, Any]) -> bool:
 def mark_synced(path: pathlib.Path, state: dict[str, Any]) -> None:
     if path.is_file():
         state[str(path)] = _file_signature(path)
+
+
+def save_state(state_path: pathlib.Path, updates: dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(state_path.with_name(state_path.name + ".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current: dict[str, Any] = {}
+        if state_path.is_file():
+            try:
+                current = json.loads(state_path.read_text(encoding="utf-8"))
+            except Exception:
+                current = {}
+        current.update(updates)
+        tmp = state_path.with_name(state_path.name + ".tmp")
+        tmp.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, state_path)
 
 
 def post_events(events: list[dict], cfg: dict[str, str]) -> tuple[int, int]:
@@ -977,6 +1322,18 @@ def discover_files(agent: str, since_hours: float) -> list[tuple[str, pathlib.Pa
             for p in codex_root.rglob("rollout-*.jsonl"):
                 if p.stat().st_mtime >= cutoff:
                     found.append(("codex", p))
+    if agent in ("all", "agy"):
+        agy_root = pathlib.Path.home() / ".gemini" / "antigravity-cli" / "conversations"
+        if agy_root.is_dir():
+            for p in agy_root.glob("*.db"):
+                try:
+                    wst = p.with_name(p.name + "-wal").stat()
+                    wal_mtime = wst.st_mtime if wst.st_size > 0 else 0.0
+                except FileNotFoundError:
+                    wal_mtime = 0.0
+                mtime = max(p.stat().st_mtime, wal_mtime)
+                if mtime >= cutoff:
+                    found.append(("agy", p))
     found.sort(key=lambda item: item[1].stat().st_mtime)
     return found
 
@@ -997,7 +1354,7 @@ def run_hook_background(agent: str) -> int:
             pass
 
     cmd = [sys.executable, str(pathlib.Path(__file__).resolve()), "--agent", agent, "--quiet"]
-    if transcript and pathlib.Path(transcript).is_file():
+    if transcript and pathlib.Path(transcript).is_file() and (agent != "agy" or transcript.endswith(".db")):
         cmd.extend(["--file", transcript])
     else:
         cmd.extend(["--since-hours", "0.5"])
@@ -1012,19 +1369,21 @@ def run_hook_background(agent: str) -> int:
         )
     except Exception:
         pass
+    if agent == "agy":
+        print("{}")
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Sync Claude Code & Codex CLI sessions into Langfuse")
-    parser.add_argument("--agent", choices=("all", "claude", "codex"), default="all")
-    parser.add_argument("--file", help="Sync a single session JSONL file")
+    parser = argparse.ArgumentParser(description="Sync Claude Code, Codex CLI & agy sessions into Langfuse")
+    parser.add_argument("--agent", choices=("all", "claude", "codex", "agy"), default="all")
+    parser.add_argument("--file", help="Sync a single session file (.jsonl, or agy .db)")
     parser.add_argument("--since-hours", type=float, default=24.0, help="Look back N hours (0 = all)")
     parser.add_argument("--force", action="store_true", help="Ignore incremental sync state")
     parser.add_argument("--dry-run", action="store_true", help="Parse and count events without sending")
     parser.add_argument("--capture", choices=("metadata", "sanitized", "full"))
     parser.add_argument("--quiet", action="store_true")
-    parser.add_argument("--hook-bg", choices=("claude", "codex"), help="Spawn detached background sync from CLI Stop/SessionEnd hook")
+    parser.add_argument("--hook-bg", choices=("claude", "codex", "agy"), help="Spawn detached background sync from CLI Stop/SessionEnd hook")
     args = parser.parse_args()
 
     if args.hook_bg:
@@ -1052,7 +1411,12 @@ def main() -> int:
 
     if args.file:
         target = pathlib.Path(args.file).expanduser()
-        agent = args.agent if args.agent != "all" else ("codex" if ".codex" in str(target) else "claude")
+        if args.agent != "all":
+            agent = args.agent
+        elif target.suffix == ".db":
+            agent = "agy"
+        else:
+            agent = "codex" if ".codex" in str(target) else "claude"
         items = [(agent, target)] if target.is_file() else []
     else:
         items = discover_files(args.agent, args.since_hours)
@@ -1061,15 +1425,19 @@ def main() -> int:
     total_events = 0
     total_sent = 0
     total_failed = 0
+    synced: dict[str, Any] = {}
 
     for agent, path in items:
         if not args.force and not needs_sync(path, state):
             continue
-        events = (
-            parse_claude_session(path, capture=cfg["capture"])
-            if agent == "claude"
-            else parse_codex_session(path, capture=cfg["capture"])
-        )
+        parsers = {"claude": parse_claude_session, "codex": parse_codex_session, "agy": parse_agy_session}
+        try:
+            events = parsers[agent](path, capture=cfg["capture"])
+        except AgySessionUnreadable as exc:
+            total_failed += 1
+            if not args.quiet:
+                print(f"skip {path.name}: {exc} (will retry)", file=sys.stderr)
+            continue
         total_files += 1
         total_events += len(events)
         if args.dry_run:
@@ -1082,11 +1450,12 @@ def main() -> int:
         total_failed += failed
         if failed == 0:
             mark_synced(path, state)
+            if str(path) in state:
+                synced[str(path)] = state[str(path)]
 
-    if not args.dry_run and total_files > 0:
+    if synced:
         try:
-            state_path.parent.mkdir(parents=True, exist_ok=True)
-            state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+            save_state(state_path, synced)
         except Exception:
             pass
 

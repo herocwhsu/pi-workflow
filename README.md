@@ -57,6 +57,8 @@ bash scripts/langfuse-up.sh --down
 
 To switch to your remote Langfuse server (e.g. `https://langfuse.firstdigital.top`) once it is ready, edit `~/.pi/agent/langfuse.env` with the remote `LANGFUSE_HOST` and keys, then run `/langfuse reload` and `/langfuse ping` inside Pi — no restart or code changes needed.
 
+To also export outside CLI sessions (Claude Code, Codex CLI, and `agy`) into Langfuse idempotently, run `python3 scripts/sync-cli-sessions.py` (or `--hook-bg claude|codex|agy` from a CLI Stop hook).
+
 ## Notes
 
 - **Zero hardcoded secrets:** `scripts/setup-host.sh` writes `~/.pi/agent/models.json` using macOS Keychain (`!security ...`), Linux `secret-tool`, or `$KIRO_PROXY_KEY`.
